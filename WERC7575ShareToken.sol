@@ -9,8 +9,6 @@ import {DecimalConstants} from "./DecimalConstants.sol";
 import {IERC7575, IERC7575Share} from "./interfaces/IERC7575.sol";
 import {IERC7575Errors} from "./interfaces/IERC7575Errors.sol";
 
-import {IVaultMetrics} from "./interfaces/IVaultMetrics.sol";
-
 import {Ownable} from "@openzeppelin/contracts/access/Ownable.sol";
 import {Ownable2Step} from "@openzeppelin/contracts/access/Ownable2Step.sol";
 import {IERC20Errors} from "@openzeppelin/contracts/interfaces/draft-IERC6093.sol";
@@ -260,42 +258,24 @@ contract WERC7575ShareToken is ERC20, IERC20Permit, EIP712, Nonces, ReentrancyGu
         if (!_assetToVault.contains(asset)) revert AssetNotRegistered();
 
         address vaultAddress = _assetToVault.get(asset);
-        // SAFETY CHECK: Prefer to query on-chain vault metrics (more comprehensive)
-        // If the vault exposes IVaultMetrics, use it to ensure no pending/claimable requests
-        bool safeToUnregister = false;
-        try IVaultMetrics(vaultAddress).getVaultMetrics() returns (IVaultMetrics.VaultMetrics memory metrics) {
-            if (!metrics.isActive
-                && metrics.totalPendingDepositAssets == 0
-                && metrics.totalClaimableRedeemAssets == 0
-                && metrics.totalCancelDepositAssets == 0
-                && metrics.activeDepositRequestersCount == 0
-                && metrics.activeRedeemRequestersCount == 0
-            ) {
-                safeToUnregister = true;
-            }
-        } catch {
-            // If metrics not available or call reverts, fall back to lighter checks below
-            safeToUnregister = false;
-        }
 
-        // As an additional guard, verify the vault holds no underlying asset balance
-        // and holds no share tokens belonging to this share contract.
-        // Use try/catch for external ERC20 balance calls.
-        bool assetZero = false;
+        // SAFETY CHECK: Validate that vault has no outstanding assets that users could claim
+        // In this architecture, we check vault's total assets rather than share supply
+        // since shares are managed by this ShareToken contract, not the vault
+        try IERC7575Vault(vaultAddress).totalAssets() returns (uint256 totalAssets) {
+            if (totalAssets != 0) revert CannotUnregisterVaultAssetBalance();
+        } catch {
+            // If we can't verify the vault has no assets, we can't safely unregister
+            // This prevents unregistration if the vault is malicious or has interface issues
+            revert("ShareToken: cannot verify vault has no outstanding assets");
+        }
+        // Additional safety: Check if vault still has any assets to prevent user fund loss
+        // This is a double-check using ERC20 interface in case totalAssets() is manipulated
         try ERC20(asset).balanceOf(vaultAddress) returns (uint256 vaultBalance) {
-            assetZero = (vaultBalance == 0);
+            if (vaultBalance != 0) revert CannotUnregisterVaultAssetBalance();
         } catch {
-            assetZero = false;
-        }
-
-        bool sharesZero = (this.balanceOf(vaultAddress) == 0);
-
-        // If IVaultMetrics provided a definitive answer, require it AND the on-chain balance checks.
-        // Otherwise require both on-chain balance checks to be zero to proceed.
-        if ((safeToUnregister && assetZero && sharesZero) || (!safeToUnregister && assetZero && sharesZero)) {
-            // ok to continue
-        } else {
-            revert CannotUnregisterVaultAssetBalance();
+            // If we can't check the asset balance in vault, err on the side of caution
+            revert("ShareToken: cannot verify vault asset balance");
         }
         // Remove vault registration and authorization (automatically removes from enumerable collection)
         _assetToVault.remove(asset);
